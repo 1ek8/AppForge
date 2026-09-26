@@ -163,6 +163,10 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
     setPhases((prev) => prev.map((p) => (p.key === key ? { ...p, ...patch } : p)));
   }, []);
 
+  const appendSystemMessage = useCallback((content: string) => {
+    setMessages((prev) => [...prev, { role: 'system', content }]);
+  }, []);
+
   const getAuthToken = useCallback(async (opts?: { skipCache?: boolean }): Promise<string | null> => {
     if (!getTokenRef.current) return null;
     try {
@@ -365,12 +369,14 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
         ledger: loadedFiles.map((f) => f.filePath),
       });
 
+      appendSystemMessage('Loading your saved project — it will open in the preview shortly.');
       setTemplateReady(true);
       return;
     }
 
     setIsLoading(true);
     updatePhase('templating', { status: 'running', current: "Processing the prompt...", error: null });
+    appendSystemMessage('Sure — I\'ll build that app for you now. This takes about a minute; files appear in the explorer and the live preview as it goes.');
 
     const classifyTemplate = async () => {
       const token = await getAuthToken();
@@ -380,6 +386,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
         setError(message);
         setIsLoading(false);
         updatePhase('templating', { status: 'error', current: null, error: message });
+        appendSystemMessage(message);
         return;
       }
 
@@ -468,13 +475,14 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
             : p
         )
       );
+      appendSystemMessage(`Something went wrong while building your app: ${message}`);
     });
 
     return () => {
       mounted = false;
       abort.abort();
     };
-  }, [prompt, savedProject, attempt, updatePhase, getAuthToken]);
+  }, [prompt, savedProject, attempt, updatePhase, getAuthToken, appendSystemMessage]);
 
   useEffect(() => {
     if (!instance || !templateReady) return;
@@ -503,6 +511,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
 
         await startDevServer();
         if (!mounted || abort.signal.aborted) return;
+        appendSystemMessage('Your project is loaded and the live preview is running.');
         setIsLoading(false);
         return;
       }
@@ -579,14 +588,17 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
             current: null,
             summary: `${ledgeredFiles.current.size} files updated`
           });
+          appendSystemMessage(`Your app is ready! ${ledgeredFiles.current.size} files are in the explorer and the live preview is running.`);
         } else if (hasArtifact) {
           const message = 'The AI response ended before the app was fully generated. The last file may be incomplete — send a follow-up like "continue where you left off".';
           setError(message);
           updatePhase('building', { status: 'error', current: null, error: message });
+          appendSystemMessage(message);
         } else {
           const message = 'The AI response did not include any project files. Please try again.';
           setError(message);
           updatePhase('building', { status: 'error', current: null, error: message });
+          appendSystemMessage(message);
         }
       }
     };
@@ -604,6 +616,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
             : p
         )
       );
+      appendSystemMessage(`Something went wrong while building your app: ${message}`);
     });
 
     return () => {
@@ -611,7 +624,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
       abort.abort();
       abortRef.current = null;
     };
-  }, [prompt, instance, templateReady, mountFiles, startDevServer, attempt, applyParsedChunk, updatePhase, postChat]);
+  }, [prompt, instance, templateReady, mountFiles, startDevServer, attempt, applyParsedChunk, updatePhase, postChat, appendSystemMessage]);
 
   const selectedFileContent = selectedFile ? fileContents.get(selectedFile) : null;
 
@@ -645,7 +658,11 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
     const text = query.trim();
     if (!text || isStreaming || !instance) return;
 
-    setMessages((prev) => [...prev, { role: 'user', content: text }, { role: 'assistant', content: '' }]);
+    setMessages((prev) => [
+      ...prev,
+      { role: 'user', content: text },
+      { role: 'system', content: 'Got it — making those changes now. Files update in the explorer as they\'re written.' },
+    ]);
     setIsStreaming(true);
     setIsLoading(true);
 
@@ -654,7 +671,6 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
     abortRef.current = abort;
 
     const parser = new StreamParser();
-    let assistantText = '';
     let artifactClosed = false;
     let streamFinished = false;
     let hasArtifact = false;
@@ -708,13 +724,6 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
           throw new Error('Response interrupted on the server');
         }
 
-        assistantText += chunk;
-        setMessages((prev) => {
-          const next = [...prev];
-          next[next.length - 1] = { role: 'assistant', content: assistantText };
-          return next;
-        });
-
         const parsed = parser.parseChunk(chunk);
 
         if (parsed.isComplete) artifactClosed = true;
@@ -724,26 +733,12 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
 
         await applyParsedChunk(parsed, abort.signal, () => isMountedRef.current);
       }
-
-      if (streamFinished && !artifactClosed && hasArtifact) {
-        const message = 'The AI response ended before finishing. The last file may be incomplete — send a follow-up like "continue where you left off".';
-        setMessages((prev) => {
-          const next = [...prev];
-          next[next.length - 1] = { role: 'assistant', content: `${assistantText}\n\n[${message}]` };
-          return next;
-        });
-        setError(message);
-      }
     } catch (error) {
       if (abort.signal.aborted || !isMountedRef.current) return;
       const message = error instanceof Error ? error.message : 'Unknown error';
       console.log(`Failed to stream follow-up for prompt: ${text}, got the following error\n${error}`);
       setError(message);
-      setMessages((prev) => {
-        const next = [...prev];
-        next[next.length - 1] = { role: 'assistant', content: `${assistantText}\n\n[Error: ${message}]` };
-        return next;
-      });
+      appendSystemMessage(`Something went wrong: ${message}`);
       setPhases((prev) =>
         prev.map((p) =>
           p.key === activePhaseRef.current
@@ -759,18 +754,23 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
             current: null,
             summary: `${ledgeredFiles.current.size} files updated`
           });
+          appendSystemMessage(`Done — ${ledgeredFiles.current.size} files updated. The preview is up to date.`);
         } else if (hasArtifact) {
+          const message = 'The AI response ended before finishing. The last file may be incomplete — send a follow-up like "continue where you left off".';
+          setError(message);
           updatePhase('building', {
             status: 'error',
             current: null,
-            error: 'The AI response ended before finishing.'
+            error: message
           });
+          appendSystemMessage(message);
         } else {
           updatePhase('building', {
             status: 'done',
             current: null,
             summary: `Reply received`
           });
+          appendSystemMessage('Noted — no file changes applied for that reply. Let me know if you\'d like anything else tweaked.');
         }
       }
       if (abortRef.current === abort) abortRef.current = null;

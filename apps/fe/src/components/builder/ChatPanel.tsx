@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 export interface ChatMessage {
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "system";
   content: string;
 }
 
@@ -43,7 +43,9 @@ const ChatPanel = ({ messages, onSend, streaming, className }: ChatPanelProps) =
                 "text-sm rounded-lg px-3 py-2 whitespace-pre-wrap break-words",
                 message.role === "user"
                   ? "bg-primary/10 text-foreground"
-                  : "bg-muted/40 text-muted-foreground"
+                  : message.role === "system"
+                    ? "bg-accent/40 text-accent-foreground border border-accent"
+                    : "bg-muted/40 text-muted-foreground"
               )}
             >
               {message.content}
