@@ -244,22 +244,18 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
       }
     }
 
-    const tree = buildFileTree(parsedFiles.map((f) => ({
-      filePath: f.filePath,
-      content: f.content
-    })));
-
-    setFileTree(tree);
-
-    setFileContents((prev) => {
-      const next = new Map(prev);
-      for (const f of parsedFiles) {
-        if (f.filePath && !locallyEditedFiles.current.has(f.filePath)) {
-          next.set(f.filePath, f.content);
-        }
+    const nextContents = new Map(fileContentsRef.current);
+    for (const f of parsedFiles) {
+      if (f.filePath && !locallyEditedFiles.current.has(f.filePath)) {
+        nextContents.set(f.filePath, f.content);
       }
-      return next;
-    });
+    }
+
+    setFileContents(nextContents);
+
+    setFileTree(buildFileTree(
+      Array.from(nextContents.entries()).map(([filePath, content]) => ({ filePath, content }))
+    ));
   }, [writeFile, updatePhase]);
 
   const handleMonacoEdit = (filePath: string, content: string) => {
