@@ -144,10 +144,25 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
   const isMountedRef = useRef(true);
   const fileContentsRef = useRef(fileContents);
   const getTokenRef = useRef(getToken);
+  const instanceRef = useRef(instance);
+  const writeFileRef = useRef(writeFile);
+  const writesUnlocked = useRef(false);
+  const pendingSandboxWrites = useRef(new Map<string, string>());
+  const streamDoneRef = useRef(false);
+  const serverReadyRef = useRef(false);
+  const readyMessagePostedRef = useRef(false);
 
   useEffect(() => {
     getTokenRef.current = getToken;
   }, [getToken]);
+
+  useEffect(() => {
+    instanceRef.current = instance;
+  }, [instance]);
+
+  useEffect(() => {
+    writeFileRef.current = writeFile;
+  }, [writeFile]);
 
   useEffect(() => {
     fileContentsRef.current = fileContents;
@@ -166,6 +181,13 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
   const appendSystemMessage = useCallback((content: string) => {
     setMessages((prev) => [...prev, { role: 'system', content }]);
   }, []);
+
+  const maybePostAppReady = useCallback(() => {
+    if (!streamDoneRef.current || !serverReadyRef.current) return;
+    if (readyMessagePostedRef.current) return;
+    readyMessagePostedRef.current = true;
+    appendSystemMessage(`Your app is ready! ${ledgeredFiles.current.size} files are in the explorer and the live preview is running.`);
+  }, [appendSystemMessage]);
 
   const getAuthToken = useCallback(async (opts?: { skipCache?: boolean }): Promise<string | null> => {
     if (!getTokenRef.current) return null;
@@ -233,7 +255,11 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
         writtenFileContents.current.get(file.filePath) !== file.content
       ) {
         writtenFileContents.current.set(file.filePath, file.content);
-        await writeFile(file.filePath, file.content);
+        if (instanceRef.current && writesUnlocked.current) {
+          await writeFileRef.current(file.filePath, file.content);
+        } else {
+          pendingSandboxWrites.current.set(file.filePath, file.content);
+        }
         if (signal.aborted || !alive()) return;
       }
 
@@ -260,7 +286,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
     setFileTree(buildFileTree(
       Array.from(nextContents.entries()).map(([filePath, content]) => ({ filePath, content }))
     ));
-  }, [writeFile, updatePhase]);
+  }, [updatePhase]);
 
   const handleMonacoEdit = (filePath: string, content: string) => {
     setFileContents((prev) => {
@@ -311,9 +337,11 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
 
   useEffect(() => {
     if (status === 'ready' && serverUrl) {
+      serverReadyRef.current = true;
       updatePhase('running', { status: 'done', current: null, summary: 'App ready' });
+      maybePostAppReady();
     }
-  }, [status, serverUrl, updatePhase]);
+  }, [status, serverUrl, updatePhase, maybePostAppReady]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -327,6 +355,11 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
     setFileTree([]);
     setFileContents(new Map());
     setSelectedFile(null);
+    writesUnlocked.current = false;
+    pendingSandboxWrites.current.clear();
+    streamDoneRef.current = false;
+    serverReadyRef.current = false;
+    readyMessagePostedRef.current = false;
 
     if (savedProject?.files?.length) {
       const loadedFiles: ParsedFile[] = savedProject.files
@@ -487,12 +520,10 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
   useEffect(() => {
     if (!instance || !templateReady) return;
 
-    const abort = new AbortController();
-    abortRef.current = abort;
     let mounted = true;
     activePhaseRef.current = 'building';
 
-    const buildProject = async () => {
+    const scaffoldProject = async () => {
       setIsLoading(true);
 
       const data = templateDataRef.current;
@@ -504,13 +535,14 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
       if (data.prompts.length === 0) {
         const filesToMount = data.files.map((f) => ({ filePath: f.filePath, content: f.content }));
         await mountFiles(filesToMount);
-        if (!mounted || abort.signal.aborted) return;
+        if (!mounted) return;
         filesToMount.forEach((f) => writtenFileContents.current.set(f.filePath, f.content));
+        writesUnlocked.current = true;
 
         updatePhase('building', { status: 'done', current: null, summary: 'Loaded from library', ledger: [] });
 
         await startDevServer();
-        if (!mounted || abort.signal.aborted) return;
+        if (!mounted) return;
         appendSystemMessage('Your project is loaded and the live preview is running.');
         setIsLoading(false);
         return;
@@ -520,15 +552,60 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
                           .map(f => ({ filePath: f.filePath, content: f.content }));
 
       await mountFiles(filesToMount);
-      if (!mounted || abort.signal.aborted) return;
+      if (!mounted) return;
 
       filesToMount.forEach(f => writtenFileContents.current.set(f.filePath, f.content));
 
+      while (pendingSandboxWrites.current.size > 0) {
+        const entries = Array.from(pendingSandboxWrites.current.entries());
+        pendingSandboxWrites.current.clear();
+        for (const [filePath, content] of entries) {
+          await writeFile(filePath, content);
+          if (!mounted) return;
+        }
+      }
+      writesUnlocked.current = true;
+
       await startDevServer();
-      if (!mounted || abort.signal.aborted) return;
+    };
 
-      updatePhase('building', { status: 'running', current: 'Streaming app code...', error: null });
+    scaffoldProject().catch((error) => {
+      if (!mounted) return;
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      console.log(`Failed to scaffold project for prompt: ${prompt}, got the following error\n${error}`);
+      setError(message);
+      setIsLoading(false);
+      setPhases((prev) =>
+        prev.map((p) =>
+          p.key === activePhaseRef.current
+            ? { ...p, status: 'error', current: null, error: message }
+            : p
+        )
+      );
+      appendSystemMessage(`Something went wrong while building your app: ${message}`);
+    });
 
+    return () => {
+      mounted = false;
+    };
+  }, [prompt, instance, templateReady, mountFiles, startDevServer, writeFile, updatePhase, appendSystemMessage]);
+
+  useEffect(() => {
+    if (!templateReady) return;
+
+    const data = templateDataRef.current;
+    if (!data || data.prompts.length === 0) return;
+
+    const abort = new AbortController();
+    abortRef.current?.abort();
+    abortRef.current = abort;
+    let mounted = true;
+    activePhaseRef.current = 'building';
+
+    setIsLoading(true);
+    updatePhase('building', { status: 'running', current: 'Streaming app code...', error: null });
+
+    const streamProject = async () => {
       const { userPrompt, templateLength, prompts } = data;
 
       const codeResponse = await postChat({ userPrompt, templateLength, prompts }, abort.signal);
@@ -588,7 +665,8 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
             current: null,
             summary: `${ledgeredFiles.current.size} files updated`
           });
-          appendSystemMessage(`Your app is ready! ${ledgeredFiles.current.size} files are in the explorer and the live preview is running.`);
+          streamDoneRef.current = true;
+          maybePostAppReady();
         } else if (hasArtifact) {
           const message = 'The AI response ended before the app was fully generated. The last file may be incomplete — send a follow-up like "continue where you left off".';
           setError(message);
@@ -603,7 +681,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
       }
     };
 
-    buildProject().catch((error) => {
+    streamProject().catch((error) => {
       if (abort.signal.aborted || !mounted) return;
       const message = error instanceof Error ? error.message : 'Unknown error';
       console.log(`Failed to build project for prompt: ${prompt}, got the following error\n${error}`);
@@ -622,9 +700,9 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
     return () => {
       mounted = false;
       abort.abort();
-      abortRef.current = null;
+      if (abortRef.current === abort) abortRef.current = null;
     };
-  }, [prompt, instance, templateReady, mountFiles, startDevServer, attempt, applyParsedChunk, updatePhase, postChat, appendSystemMessage]);
+  }, [prompt, templateReady, postChat, applyParsedChunk, updatePhase, appendSystemMessage, maybePostAppReady]);
 
   const selectedFileContent = selectedFile ? fileContents.get(selectedFile) : null;
 
@@ -643,6 +721,11 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
     ledgeredFiles.current.clear();
     locallyEditedFiles.current.clear();
     processedEvents.current = 0;
+    writesUnlocked.current = false;
+    pendingSandboxWrites.current.clear();
+    streamDoneRef.current = false;
+    serverReadyRef.current = false;
+    readyMessagePostedRef.current = false;
     setMessages([{ role: 'user', content: prompt }]);
     setPhases([
       createPhase('templating'),
