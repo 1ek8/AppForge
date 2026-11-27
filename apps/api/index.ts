@@ -4,13 +4,27 @@ import type { Request, Response } from "express";
 import { requireAuth } from "./auth.js";
 
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
-const models: string[] = ['deepseek/deepseek-v4-flash-0731', 'cohere/north-mini-code:free', 'deepseek/deepseek-v3.2'];
+const models: string[] = ['deepseek/deepseek-v4-flash-0731', 'deepseek/deepseek-v3.2'];
 
 const MAX_PROMPT_LENGTH = 4000;
 const MAX_CONTEXT_LENGTH = 250_000;
 const MAX_USER_CHANGES_LENGTH = 100_000;
 const RATE_LIMIT = { windowMs: 60_000, max: 20 };
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+/**
+ * DeepSeek V4 defaults to high-effort thinking. That is great for hard
+ * problems, but it burns seconds before the first visible token, which is
+ * exactly the wrong trade-off for a code-generation UI. "none" disables
+ * thinking; override with LLM_REASONING_EFFORT=low|medium|high if needed.
+ */
+type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+const REASONING_EFFORTS: ReasoningEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const requestedEffort = process.env.LLM_REASONING_EFFORT as ReasoningEffort | undefined;
+const REASONING_EFFORT: ReasoningEffort =
+  requestedEffort && REASONING_EFFORTS.includes(requestedEffort) ? requestedEffort : 'none';
+const MODEL_ROUTING =
+  process.env.LLM_PROVIDER_SORT === 'off' ? undefined : { sort: 'throughput' as const };
 
 function clientKey(req: Request): string {
   const cf = req.headers['cf-connecting-ip'];
@@ -194,28 +208,56 @@ The starter project files described in the previous messages ALREADY EXIST on di
       { role: 'user', content: userChanges ? `${userChanges}\n\n${userPrompt}` : userPrompt }
     ];
 
+    const sessionId =
+      typeof req.body?.sessionId === 'string' && req.body.sessionId.trim()
+        ? req.body.sessionId.trim().slice(0, 256)
+        : undefined;
+
+    const startedAt = Date.now();
     const result = await openRouter.callModel({
       models: models,
   
       input: messages,
 
-      maxOutputTokens: 16000
+      maxOutputTokens: 16000,
+
+      // Do not spend seconds "thinking" before the first file is emitted.
+      reasoning: { effort: REASONING_EFFORT },
+      // Same model, but let OpenRouter pick the fastest healthy provider.
+      provider: MODEL_ROUTING,
+      // Sticky routing keeps follow-up prompts on a warm provider/cache.
+      ...(sessionId ? { sessionId } : {})
 
     });
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    // The payload is raw artifact text, not SSE frames. text/plain is the
+    // honest type; the streaming headers below keep proxies from buffering it.
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    // Flush headers and a harmless newline immediately so the browser starts
+    // reading right away instead of waiting for the model's first token.
+    res.flushHeaders();
+    res.write('\n');
 
     let streamedChars = 0;
+    let firstDeltaAt = 0;
     for await (const delta of result.getTextStream()) {
       if (res.writableEnded) break;
+      if (!firstDeltaAt) {
+        firstDeltaAt = Date.now();
+        console.log(`[chat] first token after ${firstDeltaAt - startedAt}ms`);
+      }
       streamedChars += delta.length;
       res.write(delta);
     }
 
     res.end();
-    console.log(`[chat] stream finished: ${streamedChars} chars`);
+    console.log(
+      `[chat] stream finished: ${streamedChars} chars in ${Date.now() - startedAt}ms` +
+        (firstDeltaAt ? ` (ttft ${firstDeltaAt - startedAt}ms)` : '')
+    );
 
     try {
       const response = await result.getResponse();
@@ -251,7 +293,29 @@ enum PromptTemplate {
   OTHER = 'Other'
 }
 
+const NODE_SIGNAL =
+  /\b(node(?:\.?js)?|express|backend|back-end|api|server|rest(?:ful)?\s+api|api\s+server|cli|command[- ]line|server[- ]side|microservice|database|websocket|socket\.io|prisma|postgres|sql)\b/i;
+const REACT_SIGNAL =
+  /\b(react|next(?:\.?js)?|vite|frontend|front-end|ui|website|web\s+app|dashboard|tailwind|landing\s+page|component|spa|single[- ]page|design|theme|button|beautiful|clean|style|styling|css|layout|page)\b/i;
+
+function classifyTemplateHeuristic(prompt: string): PromptTemplate {
+  const text = prompt.toLowerCase();
+  // Prefer the frontend template when both worlds are mentioned: it is the
+  // one that can render a usable result in the preview.
+  if (REACT_SIGNAL.test(text)) return PromptTemplate.REACT;
+  if (NODE_SIGNAL.test(text)) return PromptTemplate.NODE;
+  return PromptTemplate.REACT;
+}
+
 async function classifyTemplate(prompt: string): Promise<PromptTemplate> {
+  // A one-word decision does not justify an LLM round-trip on the critical
+  // path, especially with a reasoning model. Keep the LLM path available for
+  // ambiguous cases via LLM_CLASSIFIER=true, but default to the cheap,
+  // deterministic classifier.
+  if (process.env.LLM_CLASSIFIER !== 'true') {
+    return classifyTemplateHeuristic(prompt);
+  }
+
   try {
     const template_result = await openRouter.callModel({
     models: models,
@@ -265,7 +329,9 @@ async function classifyTemplate(prompt: string): Promise<PromptTemplate> {
         content: prompt,
       }
     ],
-    maxOutputTokens: 1000
+    maxOutputTokens: 16,
+    reasoning: { effort: 'none' },
+    provider: MODEL_ROUTING,
   });
 
   const template_text = await template_result.getText();
