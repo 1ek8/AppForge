@@ -19,7 +19,7 @@ file tree, and running preview — no third-party hosting needed for the generat
   - `GET /` — health (`{"status":"ok"}`).
   - `POST /template`, `POST /chat`, and the `/projects` router all require
     `Authorization: Bearer <Clerk JWT>`.
-  - OpenRouter-backed LLM calls (secret injected at deploy time, never committed).
+  - OpenCode Console-backed LLM calls (secret injected at deploy time, never committed).
 - **Monorepo** — Turborepo + Bun workspaces; shared `packages/ui`, `packages/db`,
   `packages/typescript-config`, `packages/eslint-config`.
 - **Auth + Storage** — Clerk (Google/GitHub OAuth, hosted pages) for user authentication;
@@ -46,7 +46,9 @@ deployment.md  GCP deployment plan + gotchas (gitignored, not in git)
 Requirements: Node >= 18, `bun` 1.x.
 
 1. Set env files (copy from `.env.example`):
-   - `apps/api/.env`: `OPENROUTER_API_KEY=...`, `CLERK_SECRET_KEY=...`, `DATABASE_URL=postgres://...` (Neon)
+   - `apps/api/.env`: `OPENCODE_API_KEY=...`, `CLERK_SECRET_KEY=...`, `DATABASE_URL=postgres://...` (Neon)
+   - The API defaults to the OpenCode Go endpoint. For pay-as-you-go, add
+     `OPENCODE_BASE_URL=https://opencode.ai/inference/openai/v1`.
    - `apps/fe/.env`: `VITE_BACKEND_URL=http://localhost:3000`, `VITE_CLERK_PUBLISHABLE_KEY=pk_...`
 2. Install + run:
    ```sh
@@ -71,8 +73,8 @@ bunx turbo run test  # vitest suite (apps/fe)
 - **Continuous deployment**: a push to `main` fires Cloud Build triggers `api-deploy`
   and `fe-deploy`, which rebuild + redeploy both services automatically.
   (Cloud Build SA must be a user-managed SA; see `deployment.md` gotchas.)
-- **Secrets**: `OPENROUTER_API_KEY`, `CLERK_SECRET_KEY` and the Neon `DATABASE_URL`
-  live in Secret Manager (`openrouter_api_key`, `clerk_secret_key`, `neon_database_url`,
+- **Secrets**: `OPENCODE_API_KEY`, `CLERK_SECRET_KEY` and the Neon `DATABASE_URL`
+  live in Secret Manager (`opencode_api_key`, `clerk_secret_key`, `neon_database_url`,
   asia-south1) and are injected via `--set-secrets`.
 - **Custom domain**: Cloudflare DNS + a Cloudflare Worker reverse-proxy forwards
   the branded subdomains to the Cloud Run services (see `deployment.md` Phase 3.6).
@@ -102,11 +104,11 @@ copy it into the new project's local repo and point your opencode terminal at it
 ## Cost
 
 Identical services at scale-to-zero + Cloud Build free tier + Cloudflare free plan +
-OpenRouter (cents per call on DeepSeek models) → effectively ~$0/month.
+OpenCode Console (cents per call on DeepSeek/GLM models) → effectively ~$0/month.
 
 ## Notes / constraints
 
-- Do **not** run `POST /template` or `POST /chat` casually — each OpenRouter call
+- Do **not** run `POST /template` or `POST /chat` casually — each OpenCode call
   consumes credits. Ask before hitting them.
 - Region policy: all GCP resources stay in `asia-south1` unless explicitly documented
   otherwise in `deployment.md`.

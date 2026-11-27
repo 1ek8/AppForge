@@ -1,10 +1,37 @@
 import express from "express";
 import cors from "cors";
+import OpenAI from "openai";
 import type { Request, Response } from "express";
 import { requireAuth } from "./auth.js";
 
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
-const models: string[] = ['deepseek/deepseek-v4-flash-0731', 'deepseek/deepseek-v3.2'];
+const OPENCODE_API_KEY = process.env.OPENCODE_API_KEY;
+// Go and pay-as-you-go use different base URLs. Go is the default for
+// AppForge; set OPENCODE_BASE_URL=https://opencode.ai/inference/openai/v1
+// to switch back to pay-as-you-go credits.
+const OPENCODE_BASE_URL =
+  process.env.OPENCODE_BASE_URL ||
+  "https://opencode.ai/inference/go/openai/v1";
+
+/**
+ * OpenCode Console model chain. The first model that produces a token wins;
+ * failures before the first token fall through to the next model. These are
+ * intentionally different model families so one provider outage cannot take
+ * the whole builder down.
+ */
+const CHAT_MODELS = Array.from(
+  new Set(
+    [
+      process.env.OPENCODE_PRIMARY_MODEL || "deepseek-v4.1-flash",
+      process.env.OPENCODE_FALLBACK_MODEL_1 || "glm-5.3-flash",
+      process.env.OPENCODE_FALLBACK_MODEL_2 || "claude-haiku-5-5",
+    ]
+      .map((model) => model.trim())
+      .filter(Boolean)
+  )
+);
+const CLASSIFIER_MODEL = process.env.OPENCODE_CLASSIFIER_MODEL || "deepseek-v4.1-flash";
+const MAX_OUTPUT_TOKENS = 16_000;
+const TTFT_TIMEOUT_MS = Number(process.env.OPENCODE_TTFT_TIMEOUT_MS) || 15_000;
 
 const MAX_PROMPT_LENGTH = 4000;
 const MAX_CONTEXT_LENGTH = 250_000;
@@ -13,18 +40,44 @@ const RATE_LIMIT = { windowMs: 60_000, max: 20 };
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
 /**
- * DeepSeek V4 defaults to high-effort thinking. That is great for hard
- * problems, but it burns seconds before the first visible token, which is
- * exactly the wrong trade-off for a code-generation UI. "none" disables
- * thinking; override with LLM_REASONING_EFFORT=low|medium|high if needed.
+ * DeepSeek V4 defaults to high-effort thinking. A low effort keeps the first
+ * token fast while still giving the model room to plan. Override with
+ * LLM_REASONING_EFFORT=none|minimal|low|medium|high|xhigh|max.
  */
-type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-const REASONING_EFFORTS: ReasoningEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+const REASONING_EFFORTS: ReasoningEffort[] = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
 const requestedEffort = process.env.LLM_REASONING_EFFORT as ReasoningEffort | undefined;
 const REASONING_EFFORT: ReasoningEffort =
-  requestedEffort && REASONING_EFFORTS.includes(requestedEffort) ? requestedEffort : 'none';
-const MODEL_ROUTING =
-  process.env.LLM_PROVIDER_SORT === 'off' ? undefined : { sort: 'throughput' as const };
+  requestedEffort && REASONING_EFFORTS.includes(requestedEffort) ? requestedEffort : "low";
+
+type ChatMessage = {
+  role: "system" | "user" | "assistant";
+  content: string;
+};
+
+type ChatUsage = {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  cost?: number;
+  opencode?: {
+    allowance?: number;
+    tokens?: {
+      reasoning?: number;
+      cache_read?: number;
+      cache_write_5m?: number;
+      cache_write_1h?: number;
+    };
+  };
+};
 
 function clientKey(req: Request): string {
   const cf = req.headers['cf-connecting-ip'];
@@ -74,16 +127,178 @@ function isUserRateLimited(res: Response): boolean {
   return bucket.count > USER_RATE_LIMIT.max;
 }
 
-import { OpenRouter } from '@openrouter/sdk';
 import { getSystemPrompt } from './prompts/systemPrompt.ts';
 import { templatePrompt } from "./prompts/templatePrompt.ts";
 import { reactFileTree } from "./template/react.ts";
 import { uiPrompt } from "./prompts/uiPrompt.ts";
 import { nodeFileTree } from "./template/node.ts";
 
-const openRouter = new OpenRouter({
-  apiKey: OPENROUTER_API_KEY,
-});
+const opencode = OPENCODE_API_KEY
+  ? new OpenAI({
+      apiKey: OPENCODE_API_KEY,
+      baseURL: OPENCODE_BASE_URL,
+      defaultHeaders: {
+        // Go asks clients to identify themselves and send a stable session
+        // header. The per-request session header is set in streamChatModel.
+        "User-Agent": "AppForge/1.0",
+      },
+    })
+  : null;
+
+interface AbortRef {
+  current: AbortController | null;
+}
+
+async function streamChatModel(opts: {
+  model: string;
+  messages: ChatMessage[];
+  res: Response;
+  sessionId?: string;
+  signal: AbortSignal;
+  onFirstToken: () => void;
+}): Promise<{ model: string; wroteContent: boolean; chars: number; usage?: ChatUsage }> {
+  if (!opencode) {
+    throw new Error("OPENCODE_API_KEY is not configured");
+  }
+
+  const stream = await opencode.chat.completions.create(
+    {
+      model: opts.model,
+      messages: opts.messages,
+      max_tokens: MAX_OUTPUT_TOKENS,
+      stream: true,
+      stream_options: { include_usage: true },
+      reasoning_effort: REASONING_EFFORT,
+      ...(opts.sessionId ? { user: opts.sessionId } : {}),
+    },
+    {
+      signal: opts.signal,
+      headers: {
+        "x-opencode-session": opts.sessionId || "appforge-default",
+      },
+    }
+  );
+
+  let wroteContent = false;
+  let chars = 0;
+  let usage: ChatUsage | undefined;
+
+  for await (const chunk of stream) {
+    if (opts.signal.aborted || opts.res.writableEnded) break;
+
+    const delta = chunk.choices?.[0]?.delta?.content;
+    if (delta) {
+      if (!wroteContent) {
+        wroteContent = true;
+        opts.onFirstToken();
+      }
+      chars += delta.length;
+      opts.res.write(delta);
+    }
+
+    if (chunk.usage) {
+      usage = chunk.usage as unknown as ChatUsage;
+    }
+  }
+
+  return { model: opts.model, wroteContent, chars, usage };
+}
+
+async function streamChatWithFallback(opts: {
+  messages: ChatMessage[];
+  res: Response;
+  sessionId?: string;
+  abortRef: AbortRef;
+  clientGone: () => boolean;
+}): Promise<{ model: string; chars: number; usage?: ChatUsage; ttft?: number }> {
+  let lastError: unknown;
+
+  for (const model of CHAT_MODELS) {
+    if (opts.clientGone() || opts.res.writableEnded) {
+      break;
+    }
+
+    const controller = new AbortController();
+    opts.abortRef.current = controller;
+
+    let wroteContent = false;
+    let firstTokenAt = 0;
+    const startedAt = Date.now();
+    const timeout = setTimeout(() => {
+      if (!wroteContent) {
+        controller.abort(
+          new Error(`No token from ${model} within ${TTFT_TIMEOUT_MS}ms`)
+        );
+      }
+    }, TTFT_TIMEOUT_MS);
+
+    try {
+      const result = await streamChatModel({
+        model,
+        messages: opts.messages,
+        res: opts.res,
+        sessionId: opts.sessionId,
+        signal: controller.signal,
+        onFirstToken: () => {
+          if (wroteContent) return;
+          wroteContent = true;
+          firstTokenAt = Date.now();
+          clearTimeout(timeout);
+          console.log(
+            `[chat] model=${model} first token after ${firstTokenAt - startedAt}ms`
+          );
+        },
+      });
+
+      clearTimeout(timeout);
+
+      if (result.wroteContent) {
+        return {
+          model,
+          chars: result.chars,
+          usage: result.usage,
+          ttft: firstTokenAt ? firstTokenAt - startedAt : undefined,
+        };
+      }
+
+      lastError = new Error(`${model} returned no content`);
+      console.warn(`[chat] model=${model} returned no content; trying next model`);
+    } catch (error) {
+      clearTimeout(timeout);
+
+      if (opts.clientGone() || opts.res.writableEnded) {
+        return { model, chars: 0 };
+      }
+
+      // Once text has been sent, switching models would interleave two
+      // responses. Surface the failure and let the client show the sentinel.
+      if (wroteContent) {
+        throw error;
+      }
+
+      // A missing/invalid key or an empty balance affects every model in the
+      // chain; retrying the other two would only waste requests.
+      const status = (error as { status?: number })?.status;
+      if (status === 401 || status === 402) {
+        throw error;
+      }
+
+      lastError = error;
+      console.warn(
+        `[chat] model=${model} failed before first token:`,
+        error instanceof Error ? error.message : error
+      );
+    } finally {
+      if (opts.abortRef.current === controller) {
+        opts.abortRef.current = null;
+      }
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("All model attempts failed before producing a token");
+}
 
 const app = express();
 app.set('trust proxy', true);
@@ -213,22 +428,15 @@ The starter project files described in the previous messages ALREADY EXIST on di
         ? req.body.sessionId.trim().slice(0, 256)
         : undefined;
 
+    if (!opencode) {
+      res.status(500).json({ error: "OPENCODE_API_KEY is not configured" });
+      return;
+    }
+
     const startedAt = Date.now();
-    const result = await openRouter.callModel({
-      models: models,
-  
-      input: messages,
-
-      maxOutputTokens: 16000,
-
-      // Do not spend seconds "thinking" before the first file is emitted.
-      reasoning: { effort: REASONING_EFFORT },
-      // Same model, but let OpenRouter pick the fastest healthy provider.
-      provider: MODEL_ROUTING,
-      // Sticky routing keeps follow-up prompts on a warm provider/cache.
-      ...(sessionId ? { sessionId } : {})
-
-    });
+    const abortRef: AbortRef = { current: null };
+    let clientGone = false;
+    let onClose: (() => void) | null = null;
 
     // The payload is raw artifact text, not SSE frames. text/plain is the
     // honest type; the streaming headers below keep proxies from buffering it.
@@ -241,42 +449,51 @@ The starter project files described in the previous messages ALREADY EXIST on di
     res.flushHeaders();
     res.write('\n');
 
-    let streamedChars = 0;
-    let firstDeltaAt = 0;
-    for await (const delta of result.getTextStream()) {
-      if (res.writableEnded) break;
-      if (!firstDeltaAt) {
-        firstDeltaAt = Date.now();
-        console.log(`[chat] first token after ${firstDeltaAt - startedAt}ms`);
+    onClose = () => {
+      if (!res.writableEnded) {
+        clientGone = true;
+        abortRef.current?.abort();
       }
-      streamedChars += delta.length;
-      res.write(delta);
+    };
+    res.on('close', onClose);
+
+    const result = await streamChatWithFallback({
+      messages,
+      res,
+      sessionId,
+      abortRef,
+      clientGone: () => clientGone,
+    });
+
+    if (!clientGone && !res.writableEnded) {
+      res.end();
     }
 
-    res.end();
+    const elapsed = Date.now() - startedAt;
     console.log(
-      `[chat] stream finished: ${streamedChars} chars in ${Date.now() - startedAt}ms` +
-        (firstDeltaAt ? ` (ttft ${firstDeltaAt - startedAt}ms)` : '')
+      `[chat] model=${result.model} stream finished: ${result.chars} chars in ${elapsed}ms` +
+        (result.ttft ? ` (ttft ${result.ttft}ms)` : '')
     );
 
-    try {
-      const response = await result.getResponse();
-      const usage = response?.usage;
-      if (usage) {
-        console.log(`[chat] usage input=${usage.inputTokens} output=${usage.outputTokens} cached=${usage.inputTokensDetails?.cachedTokens ?? 0}`);
-      }
-    } catch (usageError) {
-      console.warn('[chat] failed to read usage', usageError);
+    if (result.usage) {
+      const usage = result.usage;
+      console.log(
+        `[chat] usage model=${result.model} input=${usage.prompt_tokens ?? '?'} output=${usage.completion_tokens ?? '?'} cost=${usage.cost ?? '?'}` +
+          ` allowance=${usage.opencode?.allowance ?? '?'}` +
+          ` reasoning=${usage.opencode?.tokens?.reasoning ?? 0} cache_read=${usage.opencode?.tokens?.cache_read ?? 0}`
+      );
     }
 
   } catch (error) {
       console.error("Chat endpoint error:", error);
-      if (res.headersSent) {
-        res.write("\n\n[appforge-stream-error]\n");
-        res.end();
-        return;
+      if (!res.writableEnded) {
+        if (res.headersSent) {
+          res.write("\n\n[appforge-stream-error]\n");
+          res.end();
+        } else {
+          res.status(500).json({ error: "Failed to generate response" });
+        }
       }
-      res.status(500).json({ error: "Failed to generate response" });
   }
 
 })
@@ -317,25 +534,31 @@ async function classifyTemplate(prompt: string): Promise<PromptTemplate> {
   }
 
   try {
-    const template_result = await openRouter.callModel({
-    models: models,
-    input: [
-      {
-        role: 'system',
-        content: templatePrompt,
-      },
-      {
-        role: 'user',
-        content: prompt,
-      }
-    ],
-    maxOutputTokens: 16,
-    reasoning: { effort: 'none' },
-    provider: MODEL_ROUTING,
-  });
+    if (!opencode) {
+      console.error('OPENCODE_API_KEY is not configured; using heuristic classifier');
+      return PromptTemplate.OTHER;
+    }
 
-  const template_text = await template_result.getText();
-  console.log('Raw template repsonse: ', template_text);
+    const template_result = await opencode.chat.completions.create({
+      model: CLASSIFIER_MODEL,
+      messages: [
+        {
+          role: 'system',
+          content: templatePrompt,
+        },
+        {
+          role: 'user',
+          content: prompt,
+        },
+      ],
+      max_tokens: 128,
+      reasoning_effort: REASONING_EFFORT,
+    }, {
+      headers: { "x-opencode-session": "appforge-classifier" },
+    });
+
+  const template_text = template_result.choices?.[0]?.message?.content ?? '';
+  console.log('Raw template response: ', template_text);
 
   if (!template_text || template_text.trim() === '') {
     console.error('Empty response from LLM - likely rate limited or model unavailable');
