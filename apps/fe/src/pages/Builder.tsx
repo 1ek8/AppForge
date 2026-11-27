@@ -129,6 +129,11 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
   const [error, setError] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>(() => [{ role: 'user', content: prompt }]);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [sessionId] = useState(() =>
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `builder-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  );
 
   const { instance, serverUrl, status, events, mountFiles, startDevServer, writeFile, reset } = useWebContainer();
   const [attempt, setAttempt] = useState(0);
@@ -207,7 +212,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ ...body, sessionId }),
         signal,
       });
 
@@ -220,7 +225,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
     }
 
     return response;
-  }, [getAuthToken]);
+  }, [getAuthToken, sessionId]);
 
   const applyParsedChunk = useCallback(async (result: ParseResult, signal: AbortSignal, alive: () => boolean) => {
     const {
@@ -230,8 +235,18 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
       completedActions
     } = result;
 
-    setSteps(parsedSteps);
-    setFiles(parsedFiles);
+    // parseChunk returns the full accumulated state on every chunk. Only
+    // react when something actually completed: otherwise a 500-chunk stream
+    // causes 500 full-tree/file-map renders for ~20 files.
+    const hasNewActions = completedActions.length > 0;
+    const hasNewFileActions = completedActions.some((action) => action.type === 'file');
+
+    if (hasNewActions) {
+      setSteps(parsedSteps);
+    }
+    if (hasNewFileActions) {
+      setFiles(parsedFiles);
+    }
 
     if (openAction && openAction.type === 'file' && openAction.filePath) {
       const isUpdate = writtenFileContents.current.has(openAction.filePath);
@@ -240,9 +255,11 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
         current: `${isUpdate ? 'Updating' : 'Creating'} ${openAction.filePath}`,
         error: null
       });
-    } else if (completedActions.length > 0) {
+    } else if (hasNewActions) {
       updatePhase('building', { current: null });
     }
+
+    if (!hasNewFileActions) return;
 
     for (const file of parsedFiles) {
       const isUpdate = writtenFileContents.current.has(file.filePath);
@@ -345,6 +362,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
 
   useEffect(() => {
     const abort = new AbortController();
+    const templateStartedAt = performance.now();
     let mounted = true;
 
     setTemplateReady(false);
@@ -403,6 +421,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
       });
 
       appendSystemMessage('Loading your saved project — it will open in the preview shortly.');
+      console.info(`[perf] saved project ready in ${Math.round(performance.now() - templateStartedAt)}ms`);
       setTemplateReady(true);
       return;
     }
@@ -492,6 +511,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
           setSelectedFile(parsedFiles[0].filePath);
       }
 
+      console.info(`[perf] template ready in ${Math.round(performance.now() - templateStartedAt)}ms`);
       setTemplateReady(true);
     };
 
@@ -556,17 +576,43 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
 
       filesToMount.forEach(f => writtenFileContents.current.set(f.filePath, f.content));
 
-      while (pendingSandboxWrites.current.size > 0) {
-        const entries = Array.from(pendingSandboxWrites.current.entries());
-        pendingSandboxWrites.current.clear();
-        for (const [filePath, content] of entries) {
-          await writeFile(filePath, content);
-          if (!mounted) return;
-        }
+      // Take a bounded snapshot of writes that arrived while the container was
+      // booting. Write package.json first so npm install sees the final
+      // dependency list, then unlock and let live stream writes go straight to
+      // the FS while install starts in parallel. The previous loop chased a
+      // moving queue, so a fast stream could keep it alive until generation
+      // finished, serialising install behind the LLM.
+      const pending = Array.from(pendingSandboxWrites.current.entries());
+      pendingSandboxWrites.current.clear();
+
+      const pendingPackage = pending.find(([filePath]) => filePath === 'package.json');
+      if (pendingPackage) {
+        await writeFile(pendingPackage[0], pendingPackage[1]);
+        if (!mounted) return;
       }
+
       writesUnlocked.current = true;
 
+      // The await above can let the stream enqueue more files. They are not in
+      // the snapshot, so take one more bounded pass before flushing (writes
+      // arriving after this line go straight to the container).
+      const leftover = Array.from(pendingSandboxWrites.current.entries());
+      pendingSandboxWrites.current.clear();
+
+      const leftoverPackage = leftover.find(([filePath]) => filePath === 'package.json');
+      if (leftoverPackage) {
+        await writeFile(leftoverPackage[0], leftoverPackage[1]);
+        if (!mounted) return;
+      }
+
+      const flushPending = Promise.allSettled(
+        [...pending, ...leftover]
+          .filter(([filePath]) => filePath !== 'package.json')
+          .map(([filePath, content]) => writeFile(filePath, content))
+      );
+
       await startDevServer();
+      await flushPending;
     };
 
     scaffoldProject().catch((error) => {
@@ -599,6 +645,8 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
     const abort = new AbortController();
     abortRef.current?.abort();
     abortRef.current = abort;
+    const streamStartedAt = performance.now();
+    let firstFileLogged = false;
     let mounted = true;
     activePhaseRef.current = 'building';
 
@@ -654,12 +702,18 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
 
         await applyParsedChunk(parsed, abort.signal, () => mounted);
 
+        if (!firstFileLogged && parsed.completedActions.some((action) => action.type === 'file')) {
+          firstFileLogged = true;
+          console.info(`[perf] first file after ${Math.round(performance.now() - streamStartedAt)}ms`);
+        }
+
         if(!mounted || abort.signal.aborted) break;
       }
 
       if (!abort.signal.aborted && mounted && streamFinished) {
         setIsLoading(false);
         if (artifactClosed) {
+          console.info(`[perf] stream finished in ${Math.round(performance.now() - streamStartedAt)}ms`);
           updatePhase('building', {
             status: 'done',
             current: null,

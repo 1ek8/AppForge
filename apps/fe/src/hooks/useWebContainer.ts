@@ -29,6 +29,10 @@ export interface UseWebContainerReturn {
   reset: () => Promise<void>;
 }
 
+// Written after a successful install. It lives inside node_modules, so a
+// fresh container (or a deleted node_modules) naturally invalidates it.
+const INSTALL_MARKER = 'node_modules/.appforge-install';
+
 export function useWebContainer(): UseWebContainerReturn {
   const [instance, setInstance] = useState<WebContainer | null>(null);
   const [status, setStatus] = useState<WebContainerStatus>('idle');
@@ -43,11 +47,13 @@ export function useWebContainer(): UseWebContainerReturn {
   }, []);
 
   useEffect(() => {
+    const bootStartedAt = performance.now();
     setStatus('booting');
     let mounted = true;
 
     getWebContainer().then(container => {
       if(!mounted) return;
+      console.info(`[perf] container booted in ${Math.round(performance.now() - bootStartedAt)}ms`);
       setInstance(container);
       setStatus('idle');
       console.log('Webcontainer booted successfully')
@@ -85,33 +91,83 @@ export function useWebContainer(): UseWebContainerReturn {
       return;
     }
 
-    try{
-      setStatus('installing');
-      pushEvent('npm install', 'running');
-      console.log('Before running npm install');
-      const installProc = await instance.spawn('npm', ['install']);
-
-      installProc.output.pipeTo(
-        new WritableStream({
-          write(data) {
-            console.log('[npm install', data);
-          }
-        })
-      );
-
-      const installCode = await installProc.exit;
-      pushEvent('npm install', 'done');
-      if(installCode !== 0){
-        console.error('Webcontainers npm install exited with non-zero code: ', installCode);
-        setStatus('error');
-        pushEvent('npm install', 'error', `npm install exited with code ${installCode}`);
-        return;
+    const readText = async (path: string): Promise<string | null> => {
+      try {
+        const data = await instance.fs.readFile(path, 'utf-8');
+        return typeof data === 'string' ? data : new TextDecoder().decode(data);
+      } catch {
+        return null;
       }
-      console.log('npm install executed');
+    };
+
+    try{
+      const startedAt = Date.now();
+      setStatus('installing');
+
+      // Re-installing the same dependency tree is pure latency. Compare the
+      // mounted package.json with the marker written after the last successful
+      // install and skip npm entirely when nothing changed.
+      const packageJson = await readText('package.json');
+      const installMarker = packageJson ? await readText(INSTALL_MARKER) : null;
+      const depsReady = Boolean(packageJson) && installMarker === packageJson;
+
+      if(depsReady){
+        console.log('Dependencies already installed, skipping npm install');
+        pushEvent('npm install', 'done');
+      } else {
+        pushEvent('npm install', 'running');
+        console.log('Before running npm install');
+        const installProc = await instance.spawn('npm', [
+          'install',
+          '--no-audit',
+          '--no-fund',
+          '--prefer-offline',
+          '--loglevel=error',
+        ]);
+
+        installProc.output.pipeTo(
+          new WritableStream({
+            write(data) {
+              console.log('[npm install', data);
+            }
+          })
+        );
+
+        const installCode = await installProc.exit;
+        pushEvent('npm install', 'done');
+        if(installCode !== 0){
+          console.error('Webcontainers npm install exited with non-zero code: ', installCode);
+          setStatus('error');
+          pushEvent('npm install', 'error', `npm install exited with code ${installCode}`);
+          return;
+        }
+        if(packageJson){
+          await instance.fs.writeFile(INSTALL_MARKER, packageJson).catch(() => {});
+        }
+        console.log('npm install executed');
+      }
+
+      console.info(
+        `[perf] dependencies ${depsReady ? 'cached' : 'installed'} in ${Date.now() - startedAt}ms`
+      );
 
       setStatus('starting');
       pushEvent('npm run dev', 'running');
       console.log('Starting dev server');
+
+      // Register before spawning: Vite can emit server-ready very quickly.
+      if(!serverReadyRegistered.current){
+        serverReadyRegistered.current = true;
+
+        instance.on('server-ready', (_port, url) => {
+          console.log('Webcontianer server ready at url: ', url);
+          console.info(`[perf] dev server ready in ${Date.now() - startedAt}ms`);
+          setServerUrl(url);
+          setStatus('ready');
+          pushEvent('npm run dev', 'done');
+        });
+      }
+
       const devProc = await instance.spawn('npm', ['run', 'dev']);
 
       devProc.output.pipeTo(
@@ -121,17 +177,6 @@ export function useWebContainer(): UseWebContainerReturn {
           }
         })
       );
-
-      if(!serverReadyRegistered.current){
-        serverReadyRegistered.current = true;
-
-        instance.on('server-ready', (_port, url) => {
-          console.log('Webcontianer server ready at url: ', url);
-          setServerUrl(url);
-          setStatus('ready');
-          pushEvent('npm run dev', 'done');
-        });
-      }
     } catch(err) {
       console.error('Webcontainer startDevserver error: ', err);
       setStatus('error');

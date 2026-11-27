@@ -5,6 +5,7 @@ import { FolderOpen, Sparkles, Zap, Code2, Layers } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { HAS_CLERK } from "@/lib/clerk";
+import { prewarmWebContainer } from "@/lib/webcontainer";
 
 const PENDING_PROMPT_KEY = "appforge_pending_prompt";
 
@@ -17,7 +18,10 @@ const StaticLanding = () => {
   const navigate = useNavigate();
 
   const handleSubmit = () => {
-    if (prompt.trim()) navigate("/builder", { state: { prompt } });
+    if (prompt.trim()) {
+      prewarmWebContainer();
+      navigate("/builder", { state: { prompt } });
+    }
   };
 
   return (
@@ -45,6 +49,9 @@ const ClerkLanding = () => {
   const handlePromptChange = (value: string) => {
     setPrompt(value);
     if (value.trim()) {
+      // Boot the runtime while the user is still typing; it is the longest
+      // fixed cost in the build and is independent of the prompt.
+      prewarmWebContainer();
       sessionStorage.setItem(PENDING_PROMPT_KEY, value);
     } else {
       sessionStorage.removeItem(PENDING_PROMPT_KEY);
@@ -57,6 +64,7 @@ const ClerkLanding = () => {
       openSignIn();
       return;
     }
+    prewarmWebContainer();
     sessionStorage.removeItem(PENDING_PROMPT_KEY);
     navigate("/builder", { state: { prompt } });
   };
@@ -66,6 +74,7 @@ const ClerkLanding = () => {
     const pending = sessionStorage.getItem(PENDING_PROMPT_KEY);
     if (pending && pending.trim()) {
       sessionStorage.removeItem(PENDING_PROMPT_KEY);
+      prewarmWebContainer();
       navigate("/builder", { state: { prompt: pending } });
     }
   }, [isLoaded, isSignedIn, navigate]);

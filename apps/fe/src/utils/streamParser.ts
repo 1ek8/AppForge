@@ -20,6 +20,9 @@ export interface ParseResult {
   completedActions: CompletedAction[];
 }
 
+const OPEN_TAG_SAFETY = 96;
+const CLOSE_TAG = '</boltArtifact>';
+
 export class StreamParser {
     private buffer: string = '';
     private currentArtifact: ParsedArtifact | null = null;
@@ -29,12 +32,16 @@ export class StreamParser {
     private allFiles: Map<string, ParsedFile> = new Map();
     private actionCompleteRegex = /<boltAction\s+type="([^"]*)"(?:\s+filePath="([^"]*)")?>([\s\S]*?)<\/boltAction>/g;
     private lastProcessedEnd = 0;
+    private artifactComplete = false;
+    private closeScanFrom = 0;
 
     resetForNextArtifact() {
         this.buffer = '';
         this.currentArtifact = null;
         this.processedActions.clear();
         this.lastProcessedEnd = 0;
+        this.artifactComplete = false;
+        this.closeScanFrom = 0;
     }
 
     reset() {
@@ -53,13 +60,21 @@ export class StreamParser {
 
         const completedActions = this.extractActions();
 
-        const lastStart = this.buffer.lastIndexOf('<boltArtifact');
-        const isComplete = lastStart !== -1 && this.buffer.indexOf('</boltArtifact>', lastStart) !== -1;
+        // Scan only the tail for the closing tag instead of re-scanning the
+        // whole buffer on every chunk. The 14-char overlap handles a closing
+        // tag split across two network chunks.
+        if (this.currentArtifact && !this.artifactComplete) {
+            if (this.buffer.indexOf(CLOSE_TAG, this.closeScanFrom) !== -1) {
+                this.artifactComplete = true;
+            } else {
+                this.closeScanFrom = Math.max(0, this.buffer.length - (CLOSE_TAG.length - 1));
+            }
+        }
 
         return {
             steps: [...this.steps],
             files: Array.from(this.allFiles.values()),
-            isComplete,
+            isComplete: this.artifactComplete,
             hasArtifact: this.currentArtifact !== null,
             openAction: this.trackOpenAction(),
             completedActions
@@ -83,7 +98,6 @@ export class StreamParser {
     private extractActions(): CompletedAction[] {
         const completedActions: CompletedAction[] = [];
 
-        const OPEN_TAG_SAFETY = 96;
         this.actionCompleteRegex.lastIndex = Math.max(0, this.lastProcessedEnd - OPEN_TAG_SAFETY);
 
         let match;
@@ -162,6 +176,9 @@ export class StreamParser {
     private trackOpenAction(): OpenAction | null {
         let lastOpen: RegExpMatchArray | null = null;
         const openActionRegex = /<boltAction\s+type="([^"]*)"(?:\s+filePath="([^"]*)")?\s*>/g;
+        // Completed actions cannot contain an open action, so start just
+        // before the last processed action instead of rescanning the buffer.
+        openActionRegex.lastIndex = Math.max(0, this.lastProcessedEnd - OPEN_TAG_SAFETY);
         let openMatch;
 
         while((openMatch = openActionRegex.exec(this.buffer)) != null) {

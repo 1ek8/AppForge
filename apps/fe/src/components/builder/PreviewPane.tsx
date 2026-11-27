@@ -1,9 +1,13 @@
 import { Code, Eye, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { cn } from "@/lib/utils";
-import Editor from "@monaco-editor/react";
-import { useWebContainer, WebContainerStatus } from "@/hooks/useWebContainer";
+import { WebContainerStatus } from "@/hooks/useWebContainer";
+
+// Monaco is a large editor that @monaco-editor/react fetches from a CDN on
+// mount. Loading it during boot/install competes with WebContainer and the
+// API stream, so keep it out of the critical path until the user asks for it.
+const Editor = lazy(() => import("@monaco-editor/react"));
 
 interface PreviewPaneProps {
   selectedFile: string | null;
@@ -34,7 +38,7 @@ const getLanguage = (filename: string | null): string => {
 };
 
 const PreviewPane = ({ selectedFile, fileContent, serverUrl, webContainerStatus, onEditFile }: PreviewPaneProps) => {
-  const [activeTab, setActiveTab] = useState<"preview" | "code">("code");
+  const [activeTab, setActiveTab] = useState<"preview" | "code">("preview");
 
   const handleEditorChange = (value: string | undefined) => {
     if (onEditFile && selectedFile) {
@@ -84,24 +88,32 @@ return (
       <div className="flex-1 overflow-hidden">
         {activeTab === "code" ? (
           selectedFile ? (
-            <Editor
-              height="100%"
-              language={getLanguage(selectedFile)}
-              value={fileContent ?? ""}
-              onChange={handleEditorChange}
-              theme="vs-dark"
-              options={
-                {
-                  readOnly: false,
-                  minimap: { enabled: false },
-                  fontSize: 14,
-                  lineNumbers: 'on',
-                  scrollBeyondLastLine: false,
-                  automaticLayout: true,
-                  wordWrap: 'on'
-                }
+            <Suspense
+              fallback={
+                <div className="h-full flex items-center justify-center text-sm text-muted-foreground">
+                  Loading editor…
+                </div>
               }
-            />
+            >
+              <Editor
+                height="100%"
+                language={getLanguage(selectedFile)}
+                value={fileContent ?? ""}
+                onChange={handleEditorChange}
+                theme="vs-dark"
+                options={
+                  {
+                    readOnly: false,
+                    minimap: { enabled: false },
+                    fontSize: 14,
+                    lineNumbers: 'on',
+                    scrollBeyondLastLine: false,
+                    automaticLayout: true,
+                    wordWrap: 'on'
+                  }
+                }
+              />
+            </Suspense>
           ) : (
             <div className="h-full flex items-center justify-center text-sm text-muted-foreground">
               Select a file to view and edit its contents.

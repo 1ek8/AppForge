@@ -7,13 +7,30 @@ export async function getWebContainer(): Promise<WebContainer> {
   if (webcontainerInstance) return webcontainerInstance;
   
   if (!bootPromise) {
-    bootPromise = WebContainer.boot().then((instance) => {
-      webcontainerInstance = instance;
-      return instance;
-    });
+    bootPromise = WebContainer.boot()
+      .then((instance) => {
+        webcontainerInstance = instance;
+        return instance;
+      })
+      .catch((error) => {
+        // Allow a later attempt to boot instead of caching a rejected promise
+        // for the rest of the session.
+        bootPromise = null;
+        throw error;
+      });
   }
   
   return bootPromise;
+}
+
+/**
+ * Start the (expensive) container boot while the user is still typing on the
+ * landing page. The instance is a module singleton, so the Builder reuses it.
+ */
+export function prewarmWebContainer(): void {
+  void getWebContainer().catch(() => {
+    // The Builder owns error reporting; a failed prewarm is not fatal here.
+  });
 }
 
 export async function resetWebContainer(): Promise<void> {
