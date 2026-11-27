@@ -36,6 +36,7 @@ const ProjectsInner = () => {
   const [projects, setProjects] = useState<ProjectMeta[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [openingId, setOpeningId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isLoaded || !getToken) return;
@@ -66,17 +67,52 @@ const ProjectsInner = () => {
     return user?.primaryEmailAddress?.emailAddress ?? 'there';
   }, [user]);
 
-  const openProject = (project: ProjectMeta) => {
-    navigate('/builder', {
-      state: {
-        project: {
-          id: project.id,
-          name: project.name,
-          prompt: project.prompt ?? project.name,
-          files: project.files ?? [],
+  const openProject = async (project: ProjectMeta) => {
+    if (!getToken || openingId) return;
+
+    setOpeningId(project.id);
+    setError(null);
+    try {
+      // The list endpoint only returns metadata + a file count. Hydrate the
+      // actual files before navigating, otherwise the Builder sees an empty
+      // project and regenerates from the prompt.
+      const fetchProject = async (token: string) =>
+        fetch(`${BACKEND_URL}/projects/${project.id}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+
+      let token = await getToken();
+      if (!token) throw new Error('Sign in to open this project');
+      let res = await fetchProject(token);
+      if (res.status === 401) {
+        token = await getToken({ skipCache: true });
+        if (!token) throw new Error('Sign in to open this project');
+        res = await fetchProject(token);
+      }
+      if (!res.ok) throw new Error('Failed to load project files');
+
+      const data = await res.json();
+      const full = data.project as ProjectMeta | undefined;
+      if (!full?.files?.length) {
+        throw new Error('This project has no saved files to open');
+      }
+
+      navigate('/builder', {
+        state: {
+          project: {
+            id: full.id,
+            name: full.name,
+            prompt: full.prompt ?? full.name,
+            files: full.files,
+          },
         },
-      },
-    });
+      });
+    } catch (err) {
+      console.error(err);
+      setError(err instanceof Error ? err.message : 'Failed to open project');
+    } finally {
+      setOpeningId(null);
+    }
   };
 
   const deleteProject = async (id: string) => {
@@ -153,7 +189,8 @@ const ProjectsInner = () => {
               <button
                 type="button"
                 onClick={() => openProject(project)}
-                className="text-left group"
+                disabled={openingId !== null}
+                className="text-left group disabled:opacity-60"
               >
                 <h3 className="font-semibold text-foreground group-hover:text-primary transition-colors">
                   {project.name}
@@ -168,8 +205,21 @@ const ProjectsInner = () => {
                   {new Date(project.updatedAt).toLocaleString()}
                 </span>
                 <div className="flex items-center gap-1">
-                  <Button size="sm" variant="outline" onClick={() => openProject(project)}>
-                    Open
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => openProject(project)}
+                    disabled={openingId !== null}
+                    className="gap-2 min-w-[70px]"
+                  >
+                    {openingId === project.id ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Opening
+                      </>
+                    ) : (
+                      "Open"
+                    )}
                   </Button>
                   <Button size="icon" variant="ghost" onClick={() => deleteProject(project.id)} aria-label="Delete project">
                     <Trash2 className="w-4 h-4 text-destructive" />

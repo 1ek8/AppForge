@@ -379,6 +379,18 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
     serverReadyRef.current = false;
     readyMessagePostedRef.current = false;
 
+    // A saved project must never silently fall through to generation: that
+    // regenerates from the prompt and can pick the wrong template. If the
+    // hydration fetch failed or the project was saved empty, say so.
+    if (savedProject && !savedProject.files?.length) {
+      const message = 'This saved project has no files to load. Open it from My projects again or rebuild it.';
+      setError(message);
+      setIsLoading(false);
+      updatePhase('templating', { status: 'error', current: null, error: message });
+      appendSystemMessage(message);
+      return;
+    }
+
     if (savedProject?.files?.length) {
       const loadedFiles: ParsedFile[] = savedProject.files
         .filter((f) => f.filePath && f.content !== undefined)
@@ -563,7 +575,7 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
 
         await startDevServer();
         if (!mounted) return;
-        appendSystemMessage('Your project is loaded and the live preview is running.');
+        appendSystemMessage('Your project is loaded — starting the live preview now.');
         setIsLoading(false);
         return;
       }
@@ -761,6 +773,11 @@ const BuilderContent = ({ getToken }: BuilderContentProps) => {
   const selectedFileContent = selectedFile ? fileContents.get(selectedFile) : null;
 
   const handleRetry = async () => {
+    if (savedProject && !savedProject.files?.length) {
+      navigate('/projects');
+      return;
+    }
+
     setError(null);
     setIsLoading(true);
     setTemplateReady(false);
